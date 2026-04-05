@@ -1,0 +1,46 @@
+openapi: 3.0.3
+info:
+  title: Service A (Resource Server) API
+  version: 1.0.0
+  description: Service Bからのアクセスを受け入れるリソースサーバーとしてのAPI定義。
+paths:
+  /api/a-resource:
+    get:
+      summary: Aのリソースを取得
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: string
+                    example: "Success! A-resource accessed."
+                  client:
+                    type: string
+                    example: "service-b-client"
+                  message:
+                    type: string
+                    example: "Hello from Service A"
+        '401':
+          description: 認証失敗
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+                    example: "Invalid token"
+                  details:
+                    type: string
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT

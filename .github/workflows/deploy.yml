@@ -1,0 +1,109 @@
+name: Deploy to ECS Fargate
+
+on:
+  push:
+    branches:
+      - main
+      - stg
+      - exp
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy to (Manual override)'
+        required: true
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - production
+          - staging
+          - experimental
+
+permissions:
+  id-token: write # AWS OIDC 認証
+  contents: read
+
+jobs:
+  # デプロイ先の環境名を決定する
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      env_name: ${{ steps.set-env.outputs.env_name }}
+    steps:
+      - id: set-env
+        run: |
+          INPUT_ENV="${{ github.event.inputs.environment }}"
+          BRANCH_NAME="${{ github.ref_name }}"
+          
+          # 手動選択が 'auto' (初期値) の場合、または push イベントの場合はブランチからマッピング
+          if [[ -z "$INPUT_ENV" || "$INPUT_ENV" == "auto" ]]; then
+            if [[ "$BRANCH_NAME" == "main" ]]; then
+              FINAL_ENV="production"
+            elif [[ "$BRANCH_NAME" == "stg" ]]; then
+              FINAL_ENV="staging"
+            elif [[ "$BRANCH_NAME" == "exp" ]]; then
+              FINAL_ENV="experimental"
+            else
+              echo "Error: Branch $BRANCH_NAME is not mapped to any environment. Please select manually."
+              exit 1
+            fi
+          else
+            # 手動で明示的に環境が選択された場合は、その環境を使用 (Override)
+            FINAL_ENV="$INPUT_ENV"
+          fi
+          
+          echo "Selected Environment: $FINAL_ENV"
+          echo "env_name=$FINAL_ENV" >> $GITHUB_OUTPUT
+
+  deploy:
+    needs: setup
+    runs-on: ubuntu-latest
+    # 決定された環境の Secrets を参照
+    environment: ${{ needs.setup.outputs.env_name }}
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ secrets.AWS_REGION || 'ap-northeast-1' }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build, tag, and push image to Amazon ECR
+        id: build-image
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        run: |
+          IMAGE_TAG="${{ github.sha }}"
+          
+          # サービスAのビルド・プッシュ
+          REPO_A="${{ secrets.ECR_REPOSITORY_A }}"
+          docker build -t $ECR_REGISTRY/$REPO_A:$IMAGE_TAG ./service-a
+          docker push $ECR_REGISTRY/$REPO_A:$IMAGE_TAG
+          
+          # サービスBのビルド・プッシュ
+          REPO_B="${{ secrets.ECR_REPOSITORY_B }}"
+          docker build -t $ECR_REGISTRY/$REPO_B:$IMAGE_TAG ./service-b
+          docker push $ECR_REGISTRY/$REPO_B:$IMAGE_TAG
+          
+          echo "image_tag=$IMAGE_TAG" >> $GITHUB_OUTPUT
+
+      - name: Update ECS services
+        env:
+          IMAGE_TAG: ${{ steps.build-image.outputs.image_tag }}
+        run: |
+          CLUSTER="${{ secrets.ECS_CLUSTER_NAME }}"
+          SERVICE_A="${{ secrets.ECS_SERVICE_NAME_A }}"
+          SERVICE_B="${{ secrets.ECS_SERVICE_NAME_B }}"
+          
+          # 各サービスを更新
+          echo "Deploying to Environment: ${{ needs.setup.outputs.env_name }}"
+          echo "Target Cluster: $CLUSTER, Services: $SERVICE_A, $SERVICE_B"
+          aws ecs update-service --cluster $CLUSTER --service $SERVICE_A --force-new-deployment
+          aws ecs update-service --cluster $CLUSTER --service $SERVICE_B --force-new-deployment
